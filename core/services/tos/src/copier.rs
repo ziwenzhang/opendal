@@ -21,7 +21,6 @@ use bytes::Buf;
 use http::StatusCode;
 
 use crate::core::parse_error;
-use crate::core::tos_parse_into_metadata;
 use crate::core::*;
 use opendal_core::raw::*;
 use opendal_core::*;
@@ -92,10 +91,7 @@ impl oio::MultipartCopy for TosCopier {
             .await?;
 
         match resp.status() {
-            StatusCode::OK => {
-                let headers = resp.headers();
-                tos_parse_into_metadata(&self.from, headers)
-            }
+            StatusCode::OK => parse_into_metadata(&self.from, resp.headers()),
             _ => Err(parse_error(
                 ErrorContext::new(ServiceOperation("HeadObject")),
                 resp,
@@ -129,7 +125,7 @@ impl oio::MultipartCopy for TosCopier {
                 } else {
                     MetadataBuilder::unknown()
                 };
-                meta.etag(result.etag.trim_matches('"'));
+                meta.etag(result.etag);
                 Ok(meta.build())
             }
             _ => Err(parse_error(
@@ -240,7 +236,7 @@ impl oio::MultipartCopy for TosCopier {
                     MetadataBuilder::unknown()
                 };
                 if !ret.etag.is_empty() {
-                    meta.etag(ret.etag.trim_matches('"'));
+                    meta.etag(ret.etag);
                 }
                 if !ret.version_id.is_empty() {
                     meta.version(&ret.version_id);

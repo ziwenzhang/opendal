@@ -25,7 +25,6 @@ use crate::copier::new_tos_copier;
 use crate::core::constants::X_TOS_VERSION_ID;
 use crate::core::constants::{X_TOS_DIRECTORY, X_TOS_META_PREFIX};
 use crate::core::parse_error;
-use crate::core::tos_parse_into_metadata;
 use crate::core::*;
 use crate::deleter::TosDeleter;
 use crate::lister::{TosLister, TosListers, TosObjectVersionsLister};
@@ -303,7 +302,7 @@ impl Service for TosBackend {
         match status {
             StatusCode::OK => {
                 let headers = resp.headers();
-                let mut meta = tos_parse_into_metadata(path, headers)?.into_builder();
+                let mut meta = parse_into_metadata(path, headers)?.into_builder();
 
                 let user_meta = parse_prefixed_headers(headers, X_TOS_META_PREFIX);
                 if !user_meta.is_empty() {
@@ -577,6 +576,9 @@ mod tests {
     use std::task::Poll;
     use std::task::Waker;
 
+    use http::header::{ETAG, IF_MATCH};
+    use http::{Request, Response};
+    use opendal_core::{HttpBody, HttpTransport, HttpTransporter, Operator};
     use reqsign_core::StaticEnv;
 
     use super::*;
@@ -632,6 +634,83 @@ mod tests {
         parts.headers[http::header::AUTHORIZATION]
             .to_str()
             .expect("authorization must be valid header value")
+    }
+
+    const TAG: &str = r#""abc""#;
+    struct EtagTransport;
+
+    impl HttpTransport for EtagTransport {
+        async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+            let response = Response::builder();
+            let response = match req.extensions().get::<ServiceOperation>().unwrap().0 {
+                "PutObject" => response.header(ETAG, TAG).body(""),
+                "HeadObject" => response
+                    .header(ETAG, TAG)
+                    .header("content-length", "3")
+                    .body(""),
+                "GetObject" => {
+                    assert_eq!(req.headers()[IF_MATCH], TAG);
+                    response
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(ETAG, TAG)
+                        .header("content-range", "bytes 0-0/3")
+                        .header("content-length", "1")
+                        .body("a")
+                }
+                "CopyObject" => response.body(r#"{"ETag":"\"copy\""}"#),
+                "CreateMultipartUpload" => response.body(r#"{"UploadId":"upload"}"#),
+                "UploadPartCopy" => response.body(r#"{"ETag":"\"part\""}"#),
+                "CompleteMultipartUpload" => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&req.body().to_vec()).unwrap();
+                    assert_eq!(body["Parts"][0]["ETag"], "part");
+                    response.body(r#"{"ETag":"\"copy-2\""}"#)
+                }
+                op => panic!("unexpected operation {op}"),
+            };
+            Ok(response
+                .unwrap()
+                .map(|body| HttpBody::new(futures::stream::iter([Ok(Buffer::from(body))]), None)))
+        }
+    }
+
+    fn etag_operator() -> Result<Operator> {
+        let op = Operator::new(TosBuilder::default().bucket("test").skip_signature())?;
+        Ok(op.with_context(
+            OperationContext::new().with_http_transport(HttpTransporter::new(EtagTransport)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_object_etag_round_trip() -> Result<()> {
+        let op = etag_operator()?;
+        let written = op.write("file", "abc").await?;
+        let stat = op.stat("file").await?;
+        assert_eq!(stat.etag(), Some(TAG));
+        assert_eq!(written.etag(), stat.etag());
+        let reader = op
+            .reader_with("file")
+            .if_match(stat.etag().unwrap())
+            .await?;
+        let mut stream = reader.into_bytes_stream(0..1).await?;
+        assert_eq!(stream.metadata().await?.etag(), stat.etag());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_copy_preserves_object_etag() -> Result<()> {
+        let op = etag_operator()?;
+        let copied = op.copy("file", "copy").await?;
+        assert_eq!(copied.etag(), Some(r#""copy""#));
+
+        let chunk = 5 * 1024 * 1024;
+        let copied = op
+            .copy_with("large", "multipart")
+            .chunk(chunk)
+            .source_content_length_hint(chunk as u64 + 1)
+            .await?;
+        assert_eq!(copied.etag(), Some(r#""copy-2""#));
+        Ok(())
     }
 
     #[test]

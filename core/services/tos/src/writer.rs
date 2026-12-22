@@ -26,7 +26,6 @@ use crc_fast::{CrcAlgorithm, Digest, checksum_combine};
 use http::{HeaderMap, Request, Response, StatusCode};
 
 use crate::core::parse_error;
-use crate::core::tos_parse_etag;
 use crate::core::*;
 use opendal_core::raw::*;
 use opendal_core::*;
@@ -112,7 +111,7 @@ impl TosWriter {
         } else {
             MetadataBuilder::unknown()
         };
-        if let Some(etag) = tos_parse_etag(headers)? {
+        if let Some(etag) = parse_etag(headers)? {
             meta.etag(etag);
         }
         if let Some(version) = parse_header_to_str(headers, X_TOS_VERSION_ID)? {
@@ -245,13 +244,15 @@ impl oio::MultipartWrite for TosWriter {
                         .with_context("received_crc64", received));
                     }
                 }
-                let etag = tos_parse_etag(resp.headers())?
+                // CompleteMultipartUpload expects bare part ETags in its JSON payload.
+                let etag = parse_etag(resp.headers())?
                     .ok_or_else(|| {
                         Error::new(
                             ErrorKind::Unexpected,
                             "ETag not present in returning response",
                         )
                     })?
+                    .trim_matches('"')
                     .to_string();
 
                 Ok(oio::MultipartPart {
@@ -332,8 +333,7 @@ impl oio::MultipartWrite for TosWriter {
             return Err(Error::new(ErrorKind::Unexpected, ret.message));
         }
 
-        let etag = ret.etag.trim_matches('"');
-        if self.verify_checksum && ret.key.is_empty() && etag.is_empty() {
+        if self.verify_checksum && ret.key.is_empty() && ret.etag.trim_matches('"').is_empty() {
             return Err(Error::new(
                 ErrorKind::Unexpected,
                 "TOS completion JSON did not identify the object. The object may already be visible",
@@ -342,9 +342,7 @@ impl oio::MultipartWrite for TosWriter {
 
         let mut meta = Self::parse_header_into_meta(&self.path, resp.headers())?;
         if !ret.etag.is_empty() {
-            // CompleteMultipartUpload response wraps ETag in quotes:
-            // https://www.volcengine.com/docs/6349/74868
-            meta.etag(etag);
+            meta.etag(ret.etag);
         }
         if !ret.version_id.is_empty() {
             meta.version(&ret.version_id);

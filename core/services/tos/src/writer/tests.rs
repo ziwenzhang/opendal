@@ -58,6 +58,11 @@ impl HttpTransport for ScriptedTransport {
             panic!("unexpected {actual} request");
         });
         assert_eq!(actual, expected);
+        if actual == COMPLETE {
+            let body: serde_json::Value = serde_json::from_slice(&req.body().to_vec()).unwrap();
+            assert_eq!(body["Parts"][0]["ETag"], "first");
+            assert_eq!(body["Parts"][1]["ETag"], "last");
+        }
         Ok(reply.map(|body| HttpBody::new(stream::iter([body]), None)))
     }
 }
@@ -74,7 +79,7 @@ fn staged_parts(checksum: bool) -> [Reply; 3] {
     let mut first = reply(StatusCode::OK, checksum.then_some(FIRST_PART_CRC), "");
     first
         .headers_mut()
-        .insert(ETAG, HeaderValue::from_static("first"));
+        .insert(ETAG, HeaderValue::from_static(r#""first""#));
     let mut last = reply(StatusCode::OK, checksum.then_some(LAST_PART_CRC), "");
     last.headers_mut()
         .insert(ETAG, HeaderValue::from_static("last"));
@@ -153,7 +158,7 @@ async fn completion_reports_json_rejection_and_can_be_retried() {
     assert_eq!(transport.remaining(), 1);
 
     let meta = writer.close().await.unwrap();
-    assert_eq!(meta.etag(), Some("complete"));
+    assert_eq!(meta.etag(), Some(r#""complete""#));
     assert_eq!(meta.version(), Some("version"));
     assert_eq!(
         meta.checksum(),
@@ -187,6 +192,7 @@ async fn ambiguous_completion_cannot_replay_and_abort_accepts_consumed_upload() 
         lost_body,
         reply(StatusCode::OK, Some(VECTOR_CRC), "{"),
         reply(StatusCode::OK, Some(VECTOR_CRC), "{}"),
+        reply(StatusCode::OK, Some(VECTOR_CRC), r#"{"ETag":"\"\""}"#),
         reply(StatusCode::OK, Some("0"), COMPLETE_BODY),
         reply(StatusCode::OK, None, COMPLETE_BODY),
     ] {
@@ -294,7 +300,7 @@ async fn plain_multipart_write_accepts_success_without_a_checksum() {
     let error = assert_error(writer.close().await, ErrorKind::Unexpected);
     assert_eq!(error.message(), "the target already exists");
     let meta = writer.close().await.unwrap();
-    assert_eq!(meta.etag(), Some("complete"));
+    assert_eq!(meta.etag(), Some(r#""complete""#));
     assert_eq!(meta.version(), Some("version"));
     assert!(meta.checksum().is_none());
     assert_eq!(transport.remaining(), 0);
